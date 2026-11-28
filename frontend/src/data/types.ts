@@ -18,6 +18,8 @@ export type ModuleMeta = {
   actions: string[]
   actionTargets: Record<string, string>
   metrics: string[]
+  /** 需要随动作一起提交的业务参数，例如试航起止时间、关联的复航交接单。 */
+  actionFields?: Record<string, string[]>
 }
 
 export type PageResult = {
@@ -30,6 +32,7 @@ export type PageResult = {
 export type ActionResult = {
   ok: boolean
   message: string
+  entry?: EntryRow | null
 }
 
 export type OverviewResult = {

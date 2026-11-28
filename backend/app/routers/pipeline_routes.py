@@ -36,3 +36,9 @@ def route_safety(route_id: int):
 def manifest_delivery_check(manifest_id: int):
     """运单装卸核验：运单→航次→卸货交接。"""
     return pipeline.manifest_delivery_check(manifest_id)
+
+
+@router.get("/handover/{handover_id}/arrangement")
+def revival_handover_arrangement(handover_id: int):
+    """复航交接核对：试航安排 + 凭实际释放时间排出的航次 + 发船资格。"""
+    return pipeline.revival_handover_arrangement(handover_id)

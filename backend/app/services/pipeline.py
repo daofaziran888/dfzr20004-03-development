@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.store import store
+from app.services import service_for
 
 
 def _rows_by_field(module: str, field: str, value: Any) -> list[dict[str, Any]]:
@@ -49,6 +50,12 @@ def voyage_full_track(voyage_id: int) -> dict[str, Any]:
     fuel_supplies = _rows_by_field("fuel_supply", "voyage_id", voyage_id)
     port_berths = _rows_by_field("port_berth", "voyage_id", voyage_id)
     discharges = _rows_by_field("discharge", "voyage_id", voyage_id)
+    # 复航交接单：航次计划排船时挂靠的那一张，以及同船当天生效的交接单。
+    handover = _find_one("revival_handover", voyage.get("revival_handover_id")) \
+        if voyage.get("revival_handover_id") else None
+    vessel_handovers = _rows_by_field("revival_handover", "vessel_id", vessel_id) if vessel_id else []
+    # 派船资格：维保/交接未办结的船不能直接排航次。
+    vessel_status = service_for("maintenance").vessel_status(vessel_id) if vessel_id else None
 
     # 货损关联运单
     cargo_damages = []
@@ -69,6 +76,8 @@ def voyage_full_track(voyage_id: int) -> dict[str, Any]:
         chain.append({"step": "船舶登记", "module": "vessel", "data": vessel})
     if route:
         chain.append({"step": "航线编排", "module": "route", "data": route})
+    if handover:
+        chain.append({"step": "复航交接", "module": "revival_handover", "data": handover})
     chain.append({"step": "航次计划", "module": "voyage", "data": voyage})
     for item in lock_bookings:
         chain.append({"step": "过闸排班", "module": "lock_booking", "data": item})
@@ -108,6 +117,16 @@ def voyage_full_track(voyage_id: int) -> dict[str, Any]:
             "route_to": route.get("终点港", "—") if route else "—",
             "voyage_no": voyage.get("航次编号", "—"),
             "step_count": len(chain),
+            "revival_handover_no": handover.get("交接单号") if handover else None,
+            "actual_release_time": (
+                handover.get("实际释放时间") if handover
+                else voyage.get("实际释放时间") or None
+            ),
+            "dispatch_eligible": vessel_status.get("eligible") if vessel_status else None,
+            "vessel_handovers": [
+                {"id": h.get("id"), "number": h.get("交接单号"), "status": h.get("status")}
+                for h in vessel_handovers
+            ],
         },
         "chain": chain,
     }
@@ -124,18 +143,26 @@ def vessel_operation_panorama(vessel_id: int) -> dict[str, Any]:
     crew = _rows_by_field("crew", "vessel_id", vessel_id)
     voyages = _rows_by_field("voyage", "vessel_id", vessel_id)
     maintenances = _rows_by_field("maintenance", "vessel_id", vessel_id)
+    handovers = _rows_by_field("revival_handover", "vessel_id", vessel_id)
     fuel_supplies = _rows_by_field("fuel_supply", "vessel_id", vessel_id)
     toll_fees = _rows_by_field("toll_fee", "vessel_id", vessel_id)
     port_berths = _rows_by_field("port_berth", "vessel_id", vessel_id)
+    dispatch_status = service_for("maintenance").vessel_status(vessel_id)
 
     return {
         "found": True,
         "vessel_id": vessel_id,
         "vessel_name": vessel.get("船名", "—"),
         "vessel_type": vessel.get("船舶类型", "—"),
+        "dispatch_status": dispatch_status,
         "crew": [{"id": c.get("id"), "name": c.get("船员姓名"), "role": c.get("在船职务")} for c in crew],
         "voyages": [{"id": v.get("id"), "no": v.get("航次编号"), "status": v.get("status")} for v in voyages],
-        "maintenance": [{"id": m.get("id"), "item": m.get("维保项目"), "due": m.get("下次到期")} for m in maintenances],
+        "maintenance": [{"id": m.get("id"), "item": m.get("维保项目"), "due": m.get("下次到期"), "status": m.get("status")} for m in maintenances],
+        "revival_handovers": [{
+            "id": h.get("id"), "number": h.get("交接单号"), "status": h.get("status"),
+            "trial_start": h.get("试航开始"), "trial_end": h.get("试航结束"),
+            "actual_release": h.get("实际释放时间"),
+        } for h in handovers],
         "fuel_supplies": [{"id": f.get("id"), "grade": f.get("油品标号"), "port": f.get("补给港口")} for f in fuel_supplies],
         "toll_fees": [{"id": t.get("id"), "type": t.get("费用类型"), "amount": t.get("应缴金额")} for t in toll_fees],
         "port_berths": [{"id": p.get("id"), "berth_no": p.get("泊位编号")} for p in port_berths],
@@ -167,6 +194,62 @@ def cargo_damage_trace(damage_id: int) -> dict[str, Any]:
         "voyage": {"id": voyage.get("id"), "no": voyage.get("航次编号")} if voyage else None,
         "load_plans": [{"id": lp.get("id"), "order": lp.get("装载顺序")} for lp in load_plans],
         "discharges": [{"id": d.get("id"), "port": d.get("卸货港口"), "weight": d.get("实卸重量")} for d in discharges],
+    }
+
+
+# ── 复航交接与航次安排核对 ───────────────────────────────────────────
+
+def revival_handover_arrangement(handover_id: int) -> dict[str, Any]:
+    """一张复航交接单的最终两张安排：试航占用 + 凭实际释放时间排出的航次。"""
+    handover_service = service_for("revival_handover")
+    handover = _find_one("revival_handover", handover_id)
+    if handover is None:
+        return {"found": False, "handover_id": handover_id}
+
+    vessel_id = handover.get("vessel_id")
+    vessel = _find_one("vessel", vessel_id) if vessel_id else None
+    voyages = [
+        row for row in store.rows("voyage")
+        if str(row.get("revival_handover_id")) == str(handover_id)
+    ]
+    maintenance = (
+        _find_one("maintenance", handover.get("maintenance_id"))
+        if handover.get("maintenance_id") not in (None, "") else None
+    )
+    dispatch = service_for("maintenance").vessel_status(vessel_id) if vessel_id else None
+
+    return {
+        "found": True,
+        "handover_id": handover_id,
+        "number": handover.get("交接单号"),
+        "vessel_id": vessel_id,
+        "vessel_name": vessel.get("船名", "—") if vessel else "—",
+        "status": handover.get("status"),
+        "arrangements": {
+            "trial": {
+                "start": handover.get("试航开始"),
+                "end": handover.get("试航结束"),
+                "signer": handover.get("签收人"),
+            },
+            "cargo": [{
+                "voyage_id": row.get("id"),
+                "voyage_no": row.get("航次编号"),
+                "start": row.get("计划开航"),
+                "end": row.get("预计到达"),
+                "actual_release": row.get("实际释放时间"),
+                "status": row.get("status"),
+            } for row in voyages],
+        },
+        "actual_release": handover.get("实际释放时间"),
+        "suspension_record": handover.get("停航记录"),
+        "maintenance": {
+            "id": maintenance.get("id"),
+            "status": maintenance.get("status"),
+            "suspension_record": maintenance.get("停航记录"),
+        } if maintenance else None,
+        "dispatch_eligible": dispatch.get("eligible") if dispatch else None,
+        "dispatch_status": dispatch,
+        "handover_snapshot": handover_service.get_arrangement(handover_id),
     }
 
 

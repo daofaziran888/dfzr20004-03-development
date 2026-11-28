@@ -405,3 +405,235 @@ def test_status_flow_with_cross_ref():
     voyage = _get("voyage", voyage_id)
     assert voyage["status"] == "已撤回"
     assert voyage.get("vessel_id") == vessel_id  # 引用仍保留
+
+
+# ── 测试 13: 复航交接：试航与货运时段冲突 ──────────────────────────
+
+def _handover_action(handover_id: int, action: str, **values) -> dict:
+    resp = client.post(
+        f"/api/revival_handover/{handover_id}/actions",
+        json={"action": action, "values": values},
+    )
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def _new_voyage(no: str, start: str, end: str, vessel_id: int = 3, route_id: int = 3) -> int:
+    return _create("voyage", {
+        "航次编号": no, "计划开航": start, "预计到达": end,
+        "vessel_id": vessel_id, "route_id": route_id,
+    })
+
+
+def test_revival_handover_rejects_conflicting_trial_window():
+    """试航 09:00-10:00 与货运 09:30 派船冲突：签收被拒，船仍在待试航。"""
+    voyage_id = _new_voyage("TEST-REV-001", "2026-11-28 09:30", "2026-11-29 18:00")
+    # 先让货运排在等待确认，形成“同时提交”的第二份请求。
+    assert _action("voyage", voyage_id, "提交确认")["ok"]
+
+    conflict = _handover_action(
+        1, "机务签收试航",
+        试航开始="2026-11-28 09:00", 试航结束="2026-11-28 10:00", 签收人="机务-周工",
+    )
+    assert not conflict["ok"]
+    assert "不能重叠" in conflict["message"]
+    handover = _get("revival_handover", 1)
+    assert handover["status"] == "待机务签收"
+    assert handover["试航开始"] == ""
+
+    # 换到货运前办完的空档 07:00-08:00，签收通过。
+    signed = _handover_action(
+        1, "机务签收试航",
+        试航开始="2026-11-28 07:00", 试航结束="2026-11-28 08:00", 签收人="机务-周工",
+    )
+    assert signed["ok"], signed["message"]
+    assert signed["entry"]["status"] == "待调度交接"
+
+    # 调度交接把实际释放时间定在 08:00，航次按可派时间排定。
+    dispatched = _handover_action(
+        1, "调度交接", 实际释放时间="2026-11-28 08:00", 值班调度="值班-陈调",
+    )
+    assert dispatched["ok"], dispatched["message"]
+    assert dispatched["entry"]["status"] == "已生效"
+
+    scheduled = client.post(
+        f"/api/voyage/{voyage_id}/actions",
+        json={"action": "排定航次", "values": {"revival_handover_id": 1}},
+    ).json()
+    assert scheduled["ok"], scheduled["message"]
+    assert scheduled["entry"]["status"] == "已确认"
+    assert scheduled["entry"]["复航交接单号"] == "FHJD-2026-001"
+    assert scheduled["entry"]["实际释放时间"] == "2026-11-28 08:00"
+
+
+def test_schedule_cannot_start_before_actual_release():
+    """交接 09:00-10:00 生效后，09:30 的航次仍不能排：实际释放时间是 10:00。"""
+    assert _handover_action(
+        1, "机务签收试航",
+        试航开始="2026-11-28 09:00", 试航结束="2026-11-28 10:00", 签收人="机务-周工",
+    )["ok"]
+    assert _handover_action(
+        1, "调度交接", 实际释放时间="2026-11-28 10:00", 值班调度="值班-陈调",
+    )["ok"]
+
+    early = _new_voyage("TEST-REV-002", "2026-11-28 09:30", "2026-11-29 18:00")
+    rejected = client.post(
+        f"/api/voyage/{early}/actions",
+        json={"action": "排定航次", "values": {"revival_handover_id": 1}},
+    ).json()
+    assert not rejected["ok"]
+    assert "实际释放时间" in rejected["message"]
+
+    late = _new_voyage("TEST-REV-003", "2026-11-28 10:00", "2026-11-29 18:00")
+    accepted = client.post(
+        f"/api/voyage/{late}/actions",
+        json={"action": "排定航次", "values": {"revival_handover_id": 1}},
+    ).json()
+    assert accepted["ok"], accepted["message"]
+    assert _get("voyage", late)["计划开航"] == "2026-11-28 10:00"
+
+
+def test_schedule_requires_effective_handover_and_completion_is_not_departure():
+    """完工申报只把船留在待试航；未生效的交接单不能用来排船。"""
+    voyage_id = _new_voyage("TEST-REV-004", "2026-11-28 12:00", "2026-11-29 18:00")
+
+    blocked = client.post(
+        f"/api/voyage/{voyage_id}/actions",
+        json={"action": "排定航次", "values": {"revival_handover_id": 1}},
+    ).json()
+    assert not blocked["ok"]
+    assert "不能凭完工申报直接开航" in blocked["message"]
+
+    completion = client.post(
+        "/api/maintenance/4/actions",
+        json={"action": "完工申报", "values": {"完工日期": "2026-11-28 11:00"}},
+    ).json()
+    assert completion["ok"], completion["message"]
+    assert completion["entry"]["status"] == "待试航"
+    assert completion["entry"]["复航交接单号"] == "FHJD-2026-001"
+
+    still_blocked = client.post(
+        f"/api/voyage/{voyage_id}/actions",
+        json={"action": "排定航次"},
+    ).json()
+    assert not still_blocked["ok"]
+    assert "复航交接单" in still_blocked["message"]
+
+
+def test_repeat_signing_returns_original_result_and_keeps_suspension_record():
+    """已生效的交接单再次签收只回原结果；停航记录仍可查。"""
+    first = _handover_action(
+        1, "机务签收试航",
+        试航开始="2026-11-28 07:00", 试航结束="2026-11-28 08:00", 签收人="机务-周工",
+    )
+    assert first["ok"], first["message"]
+    assert _handover_action(
+        1, "调度交接", 实际释放时间="2026-11-28 08:00", 值班调度="值班-陈调",
+    )["ok"]
+
+    repeat_sign = _handover_action(
+        1, "机务签收试航",
+        试航开始="2026-11-28 15:00", 试航结束="2026-11-28 16:00", 签收人="另一位机务",
+    )
+    assert repeat_sign["ok"]
+    assert "返回原结果" in repeat_sign["message"]
+    assert repeat_sign["entry"]["试航开始"] == "2026-11-28 07:00"
+    assert repeat_sign["entry"]["实际释放时间"] == "2026-11-28 08:00"
+    assert repeat_sign["entry"]["签收人"] == "机务-周工"
+
+    repeat_dispatch = _handover_action(1, "调度交接", 实际释放时间="2026-11-28 09:00")
+    assert repeat_dispatch["ok"]
+    assert repeat_dispatch["entry"]["实际释放时间"] == "2026-11-28 08:00"
+
+    handover = _get("revival_handover", 1)
+    assert handover["status"] == "已生效"
+    assert "MAIN-0004 主机大修" in handover["停航记录"]
+    maintenance = _get("maintenance", 4)
+    assert maintenance["status"] == "已复航"
+    assert maintenance["停航记录"] == handover["停航记录"]
+    assert maintenance["复航时间"] == "2026-11-28 08:00"
+
+
+def test_voyage_pipeline_carries_handover_release_time():
+    """航次全程跟踪要带出复航交接单与实际释放时间。"""
+    assert _handover_action(
+        1, "机务签收试航",
+        试航开始="2026-11-28 07:00", 试航结束="2026-11-28 08:00",
+    )["ok"]
+    assert _handover_action(1, "调度交接", 实际释放时间="2026-11-28 08:00")["ok"]
+    voyage_id = _new_voyage("TEST-REV-005", "2026-11-28 08:30", "2026-11-29 18:00")
+    assert client.post(
+        f"/api/voyage/{voyage_id}/actions",
+        json={"action": "排定航次", "values": {"revival_handover_id": 1}},
+    ).json()["ok"]
+
+    from app.services.pipeline import voyage_full_track
+    track = voyage_full_track(voyage_id)
+    assert track["found"]
+    assert track["summary"]["revival_handover_no"] == "FHJD-2026-001"
+    assert track["summary"]["actual_release_time"] == "2026-11-28 08:00"
+    assert any(step["module"] == "revival_handover" for step in track["chain"])
+
+# ── 测试 18: 未签收时两份请求同时提交，先到先得 ─────────────────────
+
+def test_trial_sign_rejected_when_cargo_already_scheduled():
+    """货运先排定 09:30 后，再签收 09:00-10:00 的试航必须被拒。"""
+    assert _handover_action(
+        1, "机务签收试航", 试航开始="2026-11-28 07:00", 试航结束="2026-11-28 08:00",
+    )["ok"]
+    assert _handover_action(1, "调度交接", 实际释放时间="2026-11-28 08:00")["ok"]
+    voyage_id = _new_voyage("TEST-REV-006", "2026-11-28 09:30", "2026-11-29 18:00")
+    assert client.post(
+        f"/api/voyage/{voyage_id}/actions",
+        json={"action": "排定航次", "values": {"revival_handover_id": 1}},
+    ).json()["ok"]
+
+    # 同一艘船再开一张交接单（新一次维保），试航压到 09:00-10:00。
+    maintenance_id = _create("maintenance", {
+        "维保项目": "舵机复检", "维保周期": "12个月", "vessel_id": 3,
+    })
+    assert _action("maintenance", maintenance_id, "安排维保")["ok"]
+    assert client.post(
+        f"/api/maintenance/{maintenance_id}/actions",
+        json={"action": "完工申报", "values": {"完工日期": "2026-11-28 08:30"}},
+    ).json()["ok"]
+    handover_id = _get("maintenance", maintenance_id)["交接单id"]
+    rejected = _handover_action(
+        handover_id, "机务签收试航",
+        试航开始="2026-11-28 09:00", 试航结束="2026-11-28 10:00",
+    )
+    assert not rejected["ok"]
+    assert "不能重叠" in rejected["message"]
+    assert _get("maintenance", maintenance_id)["status"] == "待试航"
+
+
+# ── 测试 19: 交接单核对视图：两张安排 + 发船资格 ─────────────────────
+
+def test_handover_arrangement_reports_trial_cargo_and_dispatch_status():
+    """最终两张安排、发船资格和停航记录都能从交接单核对视图读到。"""
+    assert _handover_action(
+        1, "机务签收试航",
+        试航开始="2026-11-28 07:00", 试航结束="2026-11-28 08:00", 签收人="机务-周工",
+    )["ok"]
+    assert _handover_action(
+        1, "调度交接", 实际释放时间="2026-11-28 08:00", 值班调度="值班-陈调",
+    )["ok"]
+    voyage_id = _new_voyage("TEST-REV-007", "2026-11-28 09:30", "2026-11-29 18:00")
+    assert client.post(
+        f"/api/voyage/{voyage_id}/actions",
+        json={"action": "排定航次", "values": {"revival_handover_id": 1}},
+    ).json()["ok"]
+
+    arrangement = client.get("/api/pipeline/handover/1/arrangement").json()
+    assert arrangement["found"]
+    assert arrangement["status"] == "已生效"
+    assert arrangement["arrangements"]["trial"]["start"] == "2026-11-28 07:00"
+    assert arrangement["arrangements"]["trial"]["end"] == "2026-11-28 08:00"
+    cargo = arrangement["arrangements"]["cargo"]
+    assert [item["voyage_id"] for item in cargo] == [voyage_id]
+    assert cargo[0]["start"] == "2026-11-28 09:30"
+    assert cargo[0]["actual_release"] == "2026-11-28 08:00"
+    assert arrangement["actual_release"] == "2026-11-28 08:00"
+    assert arrangement["dispatch_eligible"] is True
+    assert arrangement["maintenance"]["status"] == "已复航"
+    assert "主机大修" in arrangement["suspension_record"]

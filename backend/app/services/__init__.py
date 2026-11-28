@@ -15,6 +15,7 @@ from app.services.water_gauge import WaterGaugeService
 from app.services.weather_alert import WeatherAlertService
 from app.services.cargo_damage import CargoDamageService
 from app.services.maintenance import MaintenanceService
+from app.services.revival_handover import RevivalHandoverService
 from app.services.toll_fee import TollFeeService
 from app.services.ais_track import AisTrackService
 from app.services.incident_log import IncidentLogService
@@ -35,6 +36,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "weather_alert": WeatherAlertService(),
     "cargo_damage": CargoDamageService(),
     "maintenance": MaintenanceService(),
+    "revival_handover": RevivalHandoverService(),
     "toll_fee": TollFeeService(),
     "ais_track": AisTrackService(),
     "incident_log": IncidentLogService(),

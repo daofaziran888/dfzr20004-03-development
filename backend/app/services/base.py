@@ -6,6 +6,10 @@ from typing import Any
 from app.store import store
 
 
+class DomainError(Exception):
+    """业务校验不通过：由路由层转成 {ok: false, message}，不抛 500。"""
+
+
 class BaseModuleService:
     MODULE = ""
     ENTITY = ""
@@ -69,7 +73,14 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        values: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        # values 保留给需要动作参数的模块（如复航交接的试航时段）；
+        # 通用状态流转不使用它。
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
